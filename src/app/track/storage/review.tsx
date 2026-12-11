@@ -13,6 +13,7 @@ import ScreenContainer from "@/components/ui/screen-container";
 import SectionHeader from "@/components/ui/section-header";
 import { theme } from "@/constants/theme";
 import { type Results, type Result, ResultStorage } from "@/features/track/resultstorage";
+import { useSession } from "@/contexts/SessionContext";
 
 function ResultSection({
   title,
@@ -28,7 +29,7 @@ function ResultSection({
       {results.length === 0 ? (
         <Text style={styles.emptyText}>No saved results yet.</Text>
       ) : (
-        [...results].reverse().map((result, resultIndex) => (
+        results.map((result, resultIndex) => (
           <View
             key={`${result.date}-${resultIndex}`}
             style={styles.resultCard}
@@ -61,6 +62,7 @@ function ResultSection({
 }
 
 export default function ResultScreen() {
+  const { getToken } = useSession();
   const [results, setResults] = useState<Results | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isClearing, setIsClearing] = useState(false);
@@ -77,7 +79,11 @@ export default function ResultScreen() {
           onPress: async () => {
             setIsClearing(true);
             try {
-              await ResultStorage.clearAll();
+              const token = await getToken();
+              if (!token) {
+                throw new Error("Sign in to clear your assessment results.");
+              }
+              await ResultStorage.clearAll(token);
               setResults({ cas: [], symptom: [] });
             } catch (clearError: unknown) {
               Alert.alert(
@@ -101,8 +107,13 @@ export default function ResultScreen() {
       setResults(null);
       setError(null);
 
-      ResultStorage
-        .getAll()
+      getToken()
+        .then((token) => {
+          if (!token) {
+            throw new Error("Sign in to view your assessment results.");
+          }
+          return ResultStorage.getAll(token);
+        })
         .then((savedResults) => {
           if (isActive) setResults(savedResults);
         })
@@ -119,7 +130,7 @@ export default function ResultScreen() {
       return () => {
         isActive = false;
       };
-    }, []),
+    }, [getToken]),
   );
 
   return (

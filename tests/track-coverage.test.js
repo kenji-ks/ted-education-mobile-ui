@@ -7,6 +7,8 @@ const mockRouter = {
 };
 const mockUseFocusEffect = jest.fn();
 const mockTabScreens = [];
+const mockApiRequest = jest.fn();
+const mockGetToken = jest.fn();
 let mockSearchParams = {};
 
 jest.mock('expo-router', () => {
@@ -33,13 +35,12 @@ jest.mock('../src/i18n/LanguageContext', () => ({
   useLanguage: () => ({ t: (key) => key }),
 }));
 
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  __esModule: true,
-  default: {
-    getItem: jest.fn(),
-    setItem: jest.fn(),
-    removeItem: jest.fn(),
-  },
+jest.mock('../src/services/apiClient', () => ({
+  apiRequest: (...args) => mockApiRequest(...args),
+}));
+
+jest.mock('../src/contexts/SessionContext', () => ({
+  useSession: () => ({ getToken: mockGetToken }),
 }));
 
 jest.mock('../src/components/ui/section-header', () => ({
@@ -69,7 +70,6 @@ jest.mock('../src/features/profile/screens/SecurityScreen', () => ({
 const React = require('react');
 const { Alert, Pressable } = require('react-native');
 const { act, fireEvent, render, waitFor } = require('@testing-library/react-native');
-const storage = require('@react-native-async-storage/async-storage').default;
 const { ResultStorage } = require('../src/features/track/resultstorage');
 
 const CasLanding = require('../src/app/track/assessment/casland').default;
@@ -80,6 +80,7 @@ const SymptomQuiz = require('../src/app/track/sassessment/symptomtest').default;
 const SymptomResults = require('../src/app/track/sassessment/symptomresult').default;
 const ResultsReview = require('../src/app/track/storage/review').default;
 const TrackCard = require('../src/components/track/TrackCard').default;
+const DisclaimerCard = require('../src/components/track/DisclaimerCard').default;
 const TabsLayout = require('../src/app/(tabs)/_layout').default;
 const ChangePasswordRoute =
   require('../src/app/(tabs)/profile/change-password').default;
@@ -117,46 +118,52 @@ const validResults = {
   symptom: [validSymptom],
 };
 
+const storedCas = { id: 'cas-result-id', ...validCas };
+const storedSymptom = { id: 'symptom-result-id', ...validSymptom };
+
 beforeEach(() => {
   jest.clearAllMocks();
   jest.spyOn(Alert, 'alert').mockImplementation(() => {});
-  storage.getItem.mockResolvedValue(null);
-  storage.setItem.mockResolvedValue(undefined);
-  storage.removeItem.mockResolvedValue(undefined);
+  mockGetToken.mockResolvedValue('test-access-token');
+  mockApiRequest.mockImplementation((_path, options = {}) => {
+    if (options.method === 'DELETE') {
+      return Promise.resolve({ deletedCount: 0 });
+    }
+    if (options.method === 'POST') {
+      return Promise.resolve({ id: 'saved-result-id' });
+    }
+    return Promise.resolve([]);
+  });
   mockSearchParams = {};
 });
 
 describe('assessment result storage', () => {
-  test('returns empty lists when storage has no saved results', async () => {
-    await expect(ResultStorage.getAll()).resolves.toEqual({
+  test('returns empty lists when the account has no saved results', async () => {
+    await expect(ResultStorage.getAll('test-access-token')).resolves.toEqual({
       cas: [],
       symptom: [],
     });
+    expect(mockApiRequest).toHaveBeenCalledWith('/track/assessments', {
+      token: 'test-access-token',
+    });
   });
 
-  test('reads saved results for both assessment types', async () => {
-    storage.getItem.mockResolvedValue(JSON.stringify(validResults));
+  test('groups account results by assessment type', async () => {
+    mockApiRequest.mockResolvedValueOnce([storedCas, storedSymptom]);
 
-    await expect(ResultStorage.getAll()).resolves.toEqual(validResults);
+    await expect(ResultStorage.getAll('test-access-token')).resolves.toEqual(validResults);
   });
 
-  test('rejects malformed JSON and invalid top-level values', async () => {
-    storage.getItem.mockResolvedValue('{');
-    await expect(ResultStorage.getAll()).rejects.toThrow(
-      'Saved assessment results could not be read.'
+  test.each([
+    null,
+    {},
+    [{ ...storedCas, type: 'unknown' }],
+    [{ ...storedCas, answers: {} }],
+  ])('rejects malformed API assessment results', async (response) => {
+    mockApiRequest.mockResolvedValueOnce(response);
+    await expect(ResultStorage.getAll('test-access-token')).rejects.toThrow(
+      'Assessment results have an invalid format.'
     );
-
-    for (const value of [
-      null,
-      {},
-      { cas: [validSymptom], symptom: [] },
-      { cas: [], symptom: null },
-    ]) {
-      storage.getItem.mockResolvedValue(JSON.stringify(value));
-      await expect(ResultStorage.getAll()).rejects.toThrow(
-        'Saved assessment results have an invalid format.'
-      );
-    }
   });
 
   test.each([
@@ -180,34 +187,35 @@ describe('assessment result storage', () => {
       ...validCas,
       answers: [{ ...validCas.answers[0], points: null }],
     }],
-    ['score is not finite', { ...validCas, score: null }],
+    ['score is not finite', { ...validCas, score: Number.NaN }],
   ])('rejects stored results with %s', async (_label, result) => {
-    storage.getItem.mockResolvedValue(JSON.stringify({
-      cas: [result],
-      symptom: [],
-    }));
+    mockApiRequest.mockResolvedValueOnce([{ id: 'bad-result-id', ...result }]);
 
-    await expect(ResultStorage.getAll()).rejects.toThrow(
-      'Saved assessment results have an invalid format.'
+    await expect(ResultStorage.getAll('test-access-token')).rejects.toThrow(
+      'Assessment results have an invalid format.'
     );
   });
 
-  test('saves both assessment types and clears stored results', async () => {
-    await ResultStorage.save(validCas);
-    expect(storage.setItem).toHaveBeenLastCalledWith(
-      'assessment_results',
-      JSON.stringify({ cas: [validCas], symptom: [] })
-    );
+  test('saves and clears results through the authenticated API', async () => {
+    await ResultStorage.save('test-access-token', validCas);
+    expect(mockApiRequest).toHaveBeenLastCalledWith('/track/assessments', {
+      method: 'POST',
+      token: 'test-access-token',
+      body: validCas,
+    });
 
-    storage.getItem.mockResolvedValue(JSON.stringify({ cas: [], symptom: [] }));
-    await ResultStorage.save(validSymptom);
-    expect(storage.setItem).toHaveBeenLastCalledWith(
-      'assessment_results',
-      JSON.stringify({ cas: [], symptom: [validSymptom] })
-    );
+    await ResultStorage.save('test-access-token', validSymptom);
+    expect(mockApiRequest).toHaveBeenLastCalledWith('/track/assessments', {
+      method: 'POST',
+      token: 'test-access-token',
+      body: validSymptom,
+    });
 
-    await ResultStorage.clearAll();
-    expect(storage.removeItem).toHaveBeenCalledWith('assessment_results');
+    await ResultStorage.clearAll('test-access-token');
+    expect(mockApiRequest).toHaveBeenLastCalledWith('/track/assessments', {
+      method: 'DELETE',
+      token: 'test-access-token',
+    });
   });
 
   test.each([
@@ -218,10 +226,10 @@ describe('assessment result storage', () => {
     }],
     ['invalid score', { ...validCas, score: Number.NaN }],
   ])('does not save a result with %s', async (_label, result) => {
-    await expect(ResultStorage.save(result)).rejects.toThrow(
+    await expect(ResultStorage.save('test-access-token', result)).rejects.toThrow(
       'Assessment result is invalid.'
     );
-    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(mockApiRequest).not.toHaveBeenCalled();
   });
 });
 
@@ -287,7 +295,7 @@ describe('assessment routes and flows', () => {
     });
 
     router.replace.mockClear();
-    storage.setItem.mockRejectedValueOnce(new Error('disk full'));
+    mockApiRequest.mockRejectedValueOnce(new Error('disk full'));
     const symptom = await render(React.createElement(SymptomQuiz));
     await completeQuiz(
       symptom,
@@ -312,7 +320,7 @@ describe('assessment routes and flows', () => {
     await fireEvent.press(view.getByText(choiceForQuestion(count - 1)));
 
     let finishSave;
-    storage.setItem.mockImplementationOnce(
+    mockApiRequest.mockImplementationOnce(
       () => new Promise((resolve) => {
         finishSave = resolve;
       })
@@ -327,10 +335,10 @@ describe('assessment routes and flows', () => {
   });
 
   test.each([
-    [new Error('CAS storage failure'), 'CAS storage failure'],
+    [new Error('CAS API failure'), 'CAS API failure'],
     ['unknown save failure', 'Please try again.'],
   ])('reports CAS save failures', async (error, message) => {
-    storage.setItem.mockRejectedValueOnce(error);
+    mockApiRequest.mockRejectedValueOnce(error);
     const cas = await render(React.createElement(CasQuiz));
     await completeQuiz(cas, 10, (index) => (index % 2 === 0 ? 'Yes' : 'No'));
 
@@ -343,7 +351,7 @@ describe('assessment routes and flows', () => {
   });
 
   test('uses the fallback for non-Error symptom save failures', async () => {
-    storage.setItem.mockRejectedValueOnce('unknown symptom save failure');
+    mockApiRequest.mockRejectedValueOnce('unknown symptom save failure');
     const symptom = await render(React.createElement(SymptomQuiz));
     await completeQuiz(
       symptom,
@@ -362,7 +370,7 @@ describe('assessment routes and flows', () => {
 
 describe('tracking result review', () => {
   test('shows loaded results and clears them after confirmation', async () => {
-    storage.getItem.mockResolvedValue(JSON.stringify(validResults));
+    mockApiRequest.mockResolvedValueOnce([storedCas, storedSymptom]);
     const view = await render(React.createElement(ResultsReview));
     await focusResultsScreen();
 
@@ -379,14 +387,14 @@ describe('tracking result review', () => {
   });
 
   test('reports load failures and supports empty results', async () => {
-    storage.getItem.mockRejectedValueOnce(new Error('storage unavailable'));
+    mockApiRequest.mockRejectedValueOnce(new Error('API unavailable'));
     const failed = await render(React.createElement(ResultsReview));
     await focusResultsScreen();
     await waitFor(() => {
-      expect(failed.getByText('storage unavailable')).toBeTruthy();
+      expect(failed.getByText('API unavailable')).toBeTruthy();
     });
 
-    storage.getItem.mockResolvedValueOnce(JSON.stringify({ cas: [], symptom: [] }));
+    mockApiRequest.mockResolvedValueOnce([]);
     const empty = await render(React.createElement(ResultsReview));
     await focusResultsScreen();
     await waitFor(() => {
@@ -396,7 +404,7 @@ describe('tracking result review', () => {
   });
 
   test('uses a fallback message for non-Error load failures', async () => {
-    storage.getItem.mockRejectedValueOnce('unknown storage failure');
+    mockApiRequest.mockRejectedValueOnce('unknown API failure');
     const view = await render(React.createElement(ResultsReview));
     await focusResultsScreen();
 
@@ -406,14 +414,12 @@ describe('tracking result review', () => {
   });
 
   test.each([
-    [new Error('remove failed'), 'remove failed'],
-    ['unknown removal failure', 'Please try again.'],
+    [new Error('API delete failed'), 'API delete failed'],
+    ['unknown deletion failure', 'Please try again.'],
   ])('reports clear failures and restores the button', async (error, message) => {
-    storage.getItem.mockResolvedValue(JSON.stringify({
-      cas: [validCas],
-      symptom: [],
-    }));
-    storage.removeItem.mockRejectedValueOnce(error);
+    mockApiRequest
+      .mockResolvedValueOnce([storedCas])
+      .mockRejectedValueOnce(error);
     const view = await render(React.createElement(ResultsReview));
     await focusResultsScreen();
     await waitFor(() => expect(view.getByText('Clear All Results')).toBeTruthy());
@@ -430,12 +436,9 @@ describe('tracking result review', () => {
   });
 
   test('shows a clearing state while removal is pending', async () => {
-    storage.getItem.mockResolvedValue(JSON.stringify({
-      cas: [validCas],
-      symptom: [],
-    }));
+    mockApiRequest.mockResolvedValueOnce([storedCas]);
     let finishRemoval;
-    storage.removeItem.mockReturnValueOnce(
+    mockApiRequest.mockReturnValueOnce(
       new Promise((resolve) => {
         finishRemoval = resolve;
       })
@@ -464,7 +467,7 @@ describe('tracking result review', () => {
 
   test('ignores result loads that settle after focus cleanup', async () => {
     let resolveLoad;
-    storage.getItem.mockReturnValueOnce(
+    mockApiRequest.mockReturnValueOnce(
       new Promise((resolve) => {
         resolveLoad = resolve;
       })
@@ -473,13 +476,13 @@ describe('tracking result review', () => {
     const cleanup = await focusResultsScreen();
     await act(async () => {
       cleanup();
-      resolveLoad(JSON.stringify({ cas: [], symptom: [] }));
+      resolveLoad([]);
       await Promise.resolve();
     });
     expect(view.getByText('Loading results...')).toBeTruthy();
 
     let rejectLoad;
-    storage.getItem.mockReturnValueOnce(
+    mockApiRequest.mockReturnValueOnce(
       new Promise((_resolve, reject) => {
         rejectLoad = reject;
       })
@@ -507,6 +510,16 @@ test('TrackCard navigates when pressed', async () => {
 
   await fireEvent.press(view.getByRole('button', { name: 'Open photography' }));
   expect(router.push).toHaveBeenCalledWith('/track/photography');
+});
+
+test('Track disclaimer uses a supported native accessibility role', async () => {
+  const view = await render(React.createElement(DisclaimerCard, {
+    accessibilityLabel: 'Disclaimer',
+    name: 'Disclaimer:',
+    description: 'Use results to discuss symptoms with a clinician.',
+  }));
+
+  expect(view.getByLabelText('Disclaimer').props.accessibilityRole).toBe('text');
 });
 
 test('profile routes export their screens', () => {

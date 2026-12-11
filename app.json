@@ -11,7 +11,14 @@
     },
     "android": {
       "predictiveBackGestureEnabled": false,
-      "package": "com.ruichen12.tededucation"
+      "package": "com.ruichen12.tededucation",
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
+      ]
     },
     "web": {
       "bundler": "metro",
@@ -22,9 +29,13 @@
       "reactCompiler": true
     },
     "extra": {
-      "router": {},
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
       "eas": {
-        "projectId": "360f707e-06b9-49f5-999f-fce820aff6de"
+        "projectId": "f9695b95-ab62-4eff-935b-61a0f9e5043e"
       }
     },
     "plugins": [
@@ -60,6 +71,7 @@
       ],
       "expo-image",
       "expo-status-bar"
-    ]
+    ],
+    "owner": "kenji.ks"
   }
 }

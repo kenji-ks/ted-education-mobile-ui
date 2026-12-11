@@ -10,7 +10,7 @@ type DisclaimerCardProps ={
 const DisclaimerCard = (props: DisclaimerCardProps) => {
   return(
       <View
-          accessibilityRole="disclaimer"
+          accessibilityRole="text"
           accessibilityLabel={props.accessibilityLabel}
           className=" mt-2 min-h-[100px] w-[100%] py-5 flex-row items-center justify-center active:opacity-80"
           style={{

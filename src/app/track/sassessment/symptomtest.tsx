@@ -3,6 +3,7 @@ import { Alert, StyleSheet, Text, Pressable } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, Stack } from "expo-router";
 import { ResultStorage } from "@/features/track/resultstorage";
+import { useSession } from "@/contexts/SessionContext";
 
 const questions = [
 
@@ -71,6 +72,7 @@ const questions = [
 
 export default function QuizScreen() {
   const router = useRouter();
+  const { getToken } = useSession();
   const [currentQuestion, setCurrentQuestion] = useState(0);
   const [selectedAnswer, setSelectedAnswer] = useState<string | null>(null);
   const [userAnswers, setUserAnswers] = useState<{ component: string, question: string, answer: string }[]>([]);
@@ -95,7 +97,11 @@ export default function QuizScreen() {
     } else {
       setIsSaving(true);
       try {
-        await ResultStorage.save({
+        const token = await getToken();
+        if (!token) {
+          throw new Error("Sign in to save assessment results to your account.");
+        }
+        await ResultStorage.save(token, {
           type: "symptom",
           answers: nextAnswers,
           date: new Date().toISOString(),
