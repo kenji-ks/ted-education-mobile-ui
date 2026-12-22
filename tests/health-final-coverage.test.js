@@ -1,3 +1,7 @@
+jest.mock('../src/features/health/storage/HealthWorkspace', () => require('./helpers/health-test-workspace.cjs')(() => ({
+  labs: require('../src/features/health/mockdata/lab-reports').mockLabReports,
+  imaging: require('../src/features/health/mockdata/imaging-reports').mockImagingReports,
+})));
 jest.mock('../src/i18n/LanguageContext', () => ({
   useLanguage: () => ({
     language: 'en',
@@ -15,6 +19,12 @@ jest.mock('../src/contexts/AccessibilityContext', () => ({
 jest.mock('react-native-safe-area-context', () => ({
   SafeAreaView: jest.fn()
 }));
+jest.mock('expo-document-picker', () => ({
+  getDocumentAsync: jest.fn()
+}));
+jest.mock('../src/features/health/api/apiLabs', () => ({
+  uploadLabPdf: jest.fn()
+}));
 const React = require('react');
 const {
   View
@@ -22,8 +32,13 @@ const {
 const {
   render,
   fireEvent,
-  within
+  within,
+  waitFor
 } = require('@testing-library/react-native');
+const DocumentPicker = require('expo-document-picker');
+const {
+  uploadLabPdf
+} = require('../src/features/health/api/apiLabs');
 const {
   SafeAreaView
 } = require('react-native-safe-area-context');
@@ -44,7 +59,8 @@ const {
 const originalImagingReports = imagingData.mockImagingReports;
 const originalLabReports = labsData.mockLabReports;
 function mount(Component, props = {}) {
-  return render(React.createElement(Component, props));
+  const {HealthWorkspace}=require('../src/features/health/storage/HealthWorkspace');
+  return render(React.createElement(HealthWorkspace,null,React.createElement(Component, {...props,...(Component===LabPdfUpload?{getToken:async()=> 'synthetic-token'}:{})})));
 }
 async function press(view, name) {
   await fireEvent.press(view.getByRole('button', {
@@ -58,6 +74,10 @@ beforeEach(() => {
   SafeAreaView.mockImplementation(({
     children
   }) => React.createElement(View, null, children));
+
+  DocumentPicker.getDocumentAsync.mockReset();
+  uploadLabPdf.mockReset();
+
   imagingData.mockImagingReports = originalImagingReports;
   labsData.mockLabReports = originalLabReports;
 });
@@ -74,19 +94,18 @@ describe('Imaging report workflow', () => {
     await press(view, 'Sort imaging reports');
     await fireEvent.press(view.getByText('Newest first'));
     await press(view, 'View report: MRI Orbits');
-    expect(view.getByText('Simulated Imaging Report Preview')).toBeTruthy();
+    expect(view.getByText('Imaging Record Details')).toBeTruthy();
     await press(view, 'Close');
-    expect(view.queryByText('Simulated Imaging Report Preview')).toBeNull();
+    expect(view.queryByText('Imaging Record Details')).toBeNull();
   });
-  test('creates a valid simulated imaging report', async () => {
+  test('creates an imaging metadata record without a fake document', async () => {
     const view = await mount(Imaging);
-    await press(view, 'Upload Imaging Report');
+    await press(view, 'Add Imaging Record');
     await press(view, 'Save Report');
-    expect(view.getByText('Select a simulated report document.')).toBeTruthy();
     expect(view.getByText('Report name is required.')).toBeTruthy();
     expect(view.getByText('Report date is required.')).toBeTruthy();
     expect(view.getByText('Facility or location is required.')).toBeTruthy();
-    await press(view, 'Simulate selecting a PDF report');
+    expect(view.queryByText("Simulate selecting a PDF report")).toBeNull();
     await change(view, 'Report name', 'Synthetic CT report');
     await change(view, 'Report date (YYYY-MM-DD)', '2026-02-30');
     await change(view, 'Facility / location', 'Test facility');
@@ -106,7 +125,7 @@ describe('Imaging report workflow', () => {
     await change(view, 'Report name', 'Updated MRI');
     await change(view, 'Personal notes (optional)', '');
     await press(view, 'Save Report');
-    expect(view.getByText('Simulated Imaging Report Preview')).toBeTruthy();
+    expect(view.getByText('Imaging Record Details')).toBeTruthy();
     await press(view, 'Close');
     expect(view.getByText('Updated MRI')).toBeTruthy();
   });
@@ -115,7 +134,7 @@ describe('Imaging report workflow', () => {
     const view = await mount(Imaging);
     expect(view.getByText('No imaging reports added yet.')).toBeTruthy();
     await fireEvent.press(view.getAllByRole('button', {
-      name: 'Upload Imaging Report'
+      name: 'Add Imaging Record'
     })[1]);
     await press(view, 'Cancel');
     expect(view.getByText('No imaging reports added yet.')).toBeTruthy();
@@ -134,6 +153,7 @@ describe('Imaging report workflow', () => {
     await press(view, 'Save Report');
     expect(onSave).toHaveBeenCalledWith({
       ...original,
+      fileUri: "",
       notes: undefined
     });
     await press(view, 'Cancel');
@@ -160,6 +180,25 @@ describe('Imaging report workflow', () => {
   });
 });
 describe('Lab reports', () => {
+  function uploadResponse(overrides = {}) {
+    return {
+      message: 'Lab PDF processed successfully',
+      filename: 'uploaded-lab-report-draft.pdf',
+      size: 1024,
+      collectedAt: '2026-11-22',
+      measurements: {
+        tsh: { value: 1.6, unit: 'mIU/L', referenceRange: { low: 0.4, high: 4.0 } },
+        freeT4: { value: 1.2, unit: 'ng/dL', referenceRange: { low: 0.8, high: 1.8 } },
+        freeT3: null,
+        trab: { value: 1.5, unit: 'IU/L', referenceRange: { high: 1.75 } },
+        tsi: null,
+        tpo: { value: 90, unit: 'IU/mL', referenceRange: { high: 35 } },
+        selenium: { value: 102, unit: 'mcg/L', referenceRange: { low: 70, high: 150 } },
+      },
+      ...overrides,
+    };
+  }
+
   test('switches measurements and expands report history', async () => {
     const view = await mount(Labs);
     expect(view.getByText('Latest Lab Results')).toBeTruthy();
@@ -175,35 +214,115 @@ describe('Lab reports', () => {
     await fireEvent.press(view.getByText(/Lab Trends/));
     expect(view.getByText('Latest Lab Results')).toBeTruthy();
   });
+
   test('review requires confirmation before saving', async () => {
     const view = await mount(Labs);
-    await press(view, 'Review Sample Lab Report');
+
+    DocumentPicker.getDocumentAsync.mockResolvedValue({
+      canceled: false,
+      assets: [{ uri: 'file:///synthetic.pdf', name: 'synthetic.pdf', mimeType: 'application/pdf', size: 2048 }],
+    });
+
+    uploadLabPdf.mockResolvedValue(uploadResponse());
+
+    await press(view, 'Upload Lab Report');
+
+    await waitFor(() => expect(uploadLabPdf).toHaveBeenCalled());
+
     expect(view.getByRole('button', {
-      name: 'Save mock report'
+      name: 'Save report'
     })).toBeDisabled();
+
     await fireEvent.press(view.getByText(/I verified the extracted values/));
-    await press(view, 'Save mock report');
-    expect(view.getByText(labsData.mockReviewDraft.pdfFileName)).toBeTruthy();
+    await press(view, 'Save report');
+
+    expect(view.getByText('uploaded-lab-report-draft.pdf')).toBeTruthy();
   });
+
   test('rejects an invalid collection date', async () => {
     const view = await mount(Labs);
-    await press(view, 'Review Sample Lab Report');
+
+    DocumentPicker.getDocumentAsync.mockResolvedValue({
+      canceled: false,
+      assets: [{ uri: 'file:///synthetic.pdf', name: 'synthetic.pdf', mimeType: 'application/pdf', size: 2048 }],
+    });
+
+    uploadLabPdf.mockResolvedValue(uploadResponse());
+
+    await press(view, 'Upload Lab Report');
+    await waitFor(() => expect(uploadLabPdf).toHaveBeenCalled());
+
     await change(view, 'Collection date (YYYY-MM-DD)', 'invalid-date');
     await fireEvent.press(view.getByText(/I verified the extracted values/));
-    await press(view, 'Save mock report');
+    await press(view, 'Save report');
+
     expect(view.getByText('Fix validation issues before saving.')).toBeTruthy();
+
     await press(view, 'Cancel');
-    expect(view.queryByText('Review extracted lab report')).toBeNull();
+    expect(view.queryByText('Review lab results')).toBeNull();
   });
-  test('supports an empty lab report collection', async () => {
-    labsData.mockLabReports = [];
+
+  test('maps missing upload collection date to an empty review field', async () => {
     const view = await mount(Labs);
+
+    DocumentPicker.getDocumentAsync.mockResolvedValue({
+      canceled: false,
+      assets: [{ uri: 'file:///synthetic.pdf', name: 'synthetic.pdf', mimeType: 'application/pdf', size: 2048 }],
+    });
+
+    uploadLabPdf.mockResolvedValue(uploadResponse({ collectedAt: null }));
+
+    await press(view, 'Upload Lab Report');
+    await waitFor(() => expect(uploadLabPdf).toHaveBeenCalled());
+
+    expect(view.getByLabelText('Collection date (YYYY-MM-DD)').props.value).toBe('');
+  });
+
+  test('supports an empty lab report collection', async () => {
+    const view = await mount(LabTrendCard, {
+      reports: [],
+      measurementId: 'tsh',
+    });
     expect(view.getByText('No results recorded yet for this measurement.')).toBeTruthy();
   });
-  test('real medical document upload is disabled', async () => {
-    const view = await mount(LabPdfUpload);
-    expect(view.getByText(/Medical document upload is unavailable/)).toBeTruthy();
-    expect(view.queryAllByRole('button')).toHaveLength(0);
+
+  test('lab uploader handles canceled selection', async () => {
+    const view = await mount(LabPdfUpload, {
+      onUploadSuccess: jest.fn(),
+    });
+
+    DocumentPicker.getDocumentAsync.mockResolvedValue({
+      canceled: true,
+      assets: [],
+    });
+
+    await press(view, 'Upload Lab Report');
+
+    expect(view.getByText('PDF selection canceled.')).toBeTruthy();
+    expect(uploadLabPdf).not.toHaveBeenCalled();
+  });
+
+  test('review requires confirmation before saving', async () => {
+    const view = await mount(Labs);
+
+    DocumentPicker.getDocumentAsync.mockResolvedValue({
+      canceled: false,
+      assets: [{ uri: 'file:///synthetic.pdf', name: 'synthetic.pdf', mimeType: 'application/pdf', size: 2048 }],
+    });
+
+    uploadLabPdf.mockResolvedValue(uploadResponse());
+
+    await press(view, 'Upload Lab Report');
+    await waitFor(() => expect(uploadLabPdf).toHaveBeenCalled());
+
+    await fireEvent.changeText(
+      view.getByLabelText('Thyroid Stimulating Hormone, Result'),
+      '2.5'
+    );
+
+    expect(view.getByRole('button', {
+      name: 'Save report',
+    })).toBeDisabled();
   });
   test('mixed laboratory units suppress misleading trends', async () => {
     const reports = [originalLabReports[0], {
@@ -289,7 +408,7 @@ describe('Laboratory review regression contracts', () => {
   ).labMeasurementDefinitions;
 
   test.each([
-    ['Result', 'invalid', 'Enter a valid numeric result or leave it blank.'],
+    ['Result', 'invalid', 'Enter a non-negative numeric result or leave it blank.'],
     ['Unit', '', 'Unit is required when a value is recorded.'],
     ['Reference range lower limit', 'invalid', 'Enter a valid number or leave blank.'],
     ['Reference range upper limit', 'invalid', 'Enter a valid number or leave blank.'],
@@ -319,7 +438,7 @@ describe('Laboratory review regression contracts', () => {
       view.getByText(/I verified the extracted values/)
     );
 
-    await press(view, 'Save mock report');
+    await press(view, 'Save report');
 
     expect(view.getByText(message)).toBeTruthy();
     expect(onSave).not.toHaveBeenCalled();
@@ -340,7 +459,7 @@ describe('Laboratory review regression contracts', () => {
     );
 
     expect(view.getByRole('button', {
-      name: 'Save mock report',
+      name: 'Save report',
     })).toBeEnabled();
 
     await fireEvent.changeText(
@@ -351,14 +470,14 @@ describe('Laboratory review regression contracts', () => {
     );
 
     expect(view.getByRole('button', {
-      name: 'Save mock report',
+      name: 'Save report',
     })).toBeDisabled();
 
     await fireEvent.press(
       view.getByText(/I verified the extracted values/)
     );
 
-    await press(view, 'Save mock report');
+    await press(view, 'Save report');
 
     expect(onSave).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -411,4 +530,23 @@ describe('Laboratory review regression contracts', () => {
     expect(Number.isFinite(circles[0].props.cy))
       .toBe(true);
   });
+});
+// MY_HEALTH_ROUND2_REVIEW
+test('native close cancels review only when saving is not in progress',async()=>{
+  const ReviewModal=require('../src/features/health/components/labs/lab-review-modal').default;
+  const {act}=require('@testing-library/react-native');
+  let finish;
+  const onSave=jest.fn(()=>new Promise(resolve=>{finish=resolve;}));
+  const onCancel=jest.fn();
+  const view=await mount(ReviewModal,{visible:true,initialDraft:labsData.mockReviewDraft,onSave,onCancel});
+  await fireEvent(view.getByText('Review lab results'),'requestClose');
+  expect(onCancel).toHaveBeenCalledTimes(1);
+  await fireEvent.press(view.getByText(/I verified the extracted values/));
+  await act(async()=>{void press(view,'Save report');});
+  await waitFor(()=>expect(onSave).toHaveBeenCalledTimes(1));
+  await fireEvent(view.getByText('Review lab results'),'requestClose');
+  expect(onCancel).toHaveBeenCalledTimes(1);
+  await act(async()=>finish());
+  await fireEvent(view.getByText('Review lab results'),'requestClose');
+  expect(onCancel).toHaveBeenCalledTimes(2);
 });

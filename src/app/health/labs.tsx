@@ -1,38 +1,52 @@
 import { useLanguage as useLocale10 } from '@/i18n/LanguageContext';
-import { useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useMemo, useRef, useState } from "react";
+import { Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import LabHistoryCard from "@/features/health/components/labs/lab-history-card";
 import LabMeasurementSelector from "@/features/health/components/labs/lab-measurement-selector";
+import LabPdfUpload from "@/features/health/components/labs/lab-pdf-upload";
 import LabResultRow from "@/features/health/components/labs/lab-result-row";
 import LabReviewModal from "@/features/health/components/labs/lab-review-modal";
 import LabTrendCard from "@/features/health/components/labs/lab-trend-card";
-import AppButton from "@/components/ui/app-button";
 import AppCard from "@/components/ui/app-card";
 import ScreenContainer from "@/components/ui/screen-container";
 import {
   formatCollectionDate,
   getMeasurementDefinition,
+  labMeasurementIds,
   labMeasurementDefinitions,
   sortReportsByCollectionDate,
   type LabMeasurementId,
   type LabReport,
 } from "@/features/health/constants/lab-measurements";
+import {
+  type LabUploadMeasurement,
+  type LabUploadResponse,
+} from "@/features/health/api/apiLabs";
+import type { LabReviewDraftInput } from "@/features/health/components/labs/lab-review-form";
 import { theme } from "@/constants/theme";
-import { mockLabReports, mockReviewDraft } from "@/features/health/mockdata/lab-reports";
+import { useHealthCollection, useHealthWorkspace } from "@/features/health/storage/HealthWorkspace";
+import { AppText as Text } from "@/components/ui/AppText";
+import AppButton from "@/components/ui/app-button";
 
 type LabsView = "trends" | "history";
 
 export default function LabsScreen() {
-  const { tr: tr10 } = useLocale10();
+  const { t: tr10 } = useLocale10();
 
-  const [reports, setReports] = useState<LabReport[]>(mockLabReports);
+  const [reports, setReports] = useHealthCollection("labs");
+  const { getToken, busy } = useHealthWorkspace();
+  const saveLock = useRef(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [view, setView] = useState<LabsView>("trends");
   const [selectedMeasurementId, setSelectedMeasurementId] =
     useState<LabMeasurementId>("tsh");
   const [expandedReportIds, setExpandedReportIds] = useState<
     Record<string, boolean>
   >({});
-  const [reviewVisible, setReviewVisible] = useState(false);
+  const [reviewDraft, setReviewDraft] =
+    useState<LabReviewDraftInput | null>(null);
+  const [reviewVersion, setReviewVersion] = useState(0);
+  const [savingReport, setSavingReport] = useState(false);
 
   const sortedReports = useMemo(
     () => sortReportsByCollectionDate(reports, "desc"),
@@ -58,14 +72,95 @@ export default function LabsScreen() {
     }));
   }
 
-  function openMockReview() {
-    setReviewVisible(true);
+  function toDraftMeasurement(
+    measurement: LabUploadMeasurement | null,
+  ): {
+    value: string;
+    unit: string;
+    low: string;
+    high: string;
+  } {
+    return {
+      value:
+        typeof measurement?.value === "number"
+          ? String(measurement.value)
+          : "",
+      unit: typeof measurement?.unit === "string" ? measurement.unit : "",
+      low:
+        typeof measurement?.referenceRange?.low === "number"
+          ? String(measurement.referenceRange.low)
+          : "",
+      high:
+        typeof measurement?.referenceRange?.high === "number"
+          ? String(measurement.referenceRange.high)
+          : "",
+    };
   }
 
-  function saveMockReport(report: LabReport) {
-    setReports((current) => [...current, report]);
-    setReviewVisible(false);
-    setView("history");
+  function mapUploadResponseToReviewDraft(
+    response: LabUploadResponse,
+  ): LabReviewDraftInput {
+    const measurements = labMeasurementIds.reduce(
+      (result: LabReviewDraftInput["measurements"], id: LabMeasurementId) => {
+        result[id] = toDraftMeasurement(response.measurements[id]);
+        return result;
+      },
+      {} as LabReviewDraftInput["measurements"],
+    );
+
+    return {
+      pdfFileName: response.filename,
+      collectedAt: response.collectedAt?.slice(0,10) ?? "",
+      measurements,
+    };
+  }
+
+  function onUploadSuccess(response: LabUploadResponse) {
+    setEditingId(null);
+    const draft = mapUploadResponseToReviewDraft(response);
+    setReviewDraft(draft);
+    setReviewVersion((current) => current + 1);
+  }
+
+  async function saveReviewedReport(report: LabReport) {
+    if (saveLock.current || busy) {
+      return;
+    }
+
+    saveLock.current = true;
+    setSavingReport(true);
+
+    try {
+      const same = (item: LabReport) => item.id !== editingId && item.collectedAt === report.collectedAt && item.pdfFileName === report.pdfFileName && JSON.stringify(item.measurements) === JSON.stringify(report.measurements);
+      if (reports.some(same)) { Alert.alert("Duplicate lab report", "An identical report is already saved. Edit the existing record instead."); return; }
+      const saved = await setReports(current => {
+        if (current.some(same)) throw new Error("Duplicate report");
+        return editingId ? current.map(item => item.id === editingId ? {...report, id: editingId} : item) : [report, ...current];
+      });
+      if (!saved) return;
+      setReviewDraft(null);
+      setEditingId(null);
+      setView("history");
+    } finally {
+      saveLock.current = false;
+      setSavingReport(false);
+    }
+
+  }
+
+  function cancelReview() {
+    setReviewDraft(null);
+    setEditingId(null);
+  }
+
+  function manualOrEdit(report?: LabReport) {
+    setEditingId(report?.id ?? null);
+    setReviewDraft({pdfFileName: report?.pdfFileName ?? "Manual entry", collectedAt: report?.collectedAt ?? "", measurements: Object.fromEntries(labMeasurementIds.map(id => [id, toDraftMeasurement(report?.measurements[id] ?? null)])) as LabReviewDraftInput["measurements"]});
+    setReviewVersion(v => v+1);
+  }
+
+  function deleteReport(id: string) {
+    Alert.alert("Delete lab report?", "This cannot be undone.", [{text:"Cancel",style:"cancel"}, {text:"Delete",style:"destructive",onPress:()=>{void setReports(current=>current.filter(r=>r.id!==id));}}]);
   }
 
   return (
@@ -76,7 +171,13 @@ export default function LabsScreen() {
             Track and compare thyroid-related laboratory results across your
             reports.
           </Text>
-          <AppButton title={tr10("Review Sample Lab Report")} onPress={openMockReview} />
+          <Text>PDF extraction sends a synthetic test document to the server. Review extracted values before saving. Original PDFs are not retained by this feature.</Text>
+          <AppButton title="Enter lab results manually" disabled={busy || savingReport} onPress={()=>manualOrEdit()}/>
+          <LabPdfUpload
+            getToken={getToken}
+            disabled={savingReport || busy}
+            onUploadSuccess={onUploadSuccess}
+          />
         </View>
         <View style={styles.toggleRow}>
           <Pressable
@@ -145,24 +246,30 @@ export default function LabsScreen() {
           </View>
         ) : (
           <View style={styles.sectionStack}>
+            {!sortedReports.length && <Text>No lab reports recorded yet.</Text>}
             {sortedReports.map((report) => (
+              <View key={report.id}>
               <LabHistoryCard
                 key={report.id}
                 report={report}
                 expanded={Boolean(expandedReportIds[report.id])}
                 onToggle={() => toggleHistoryCard(report.id)}
               />
+              <AppButton title="Edit lab report" disabled={busy} onPress={()=>manualOrEdit(report)}/>
+              <AppButton title="Delete lab report" variant="secondary" disabled={busy} onPress={()=>deleteReport(report.id)}/>
+              </View>
             ))}
           </View>
         )}
       </ScrollView>
 
-      {reviewVisible && (
+      {reviewDraft && (
         <LabReviewModal
-          visible={reviewVisible}
-          initialDraft={mockReviewDraft}
-          onCancel={() => setReviewVisible(false)}
-          onSave={saveMockReport}
+          key={`lab-review-${reviewVersion}`}
+          visible
+          initialDraft={reviewDraft}
+          onCancel={cancelReview}
+          onSave={saveReviewedReport}
         />
       )}
     </ScreenContainer>
