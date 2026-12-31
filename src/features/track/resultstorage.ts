@@ -1,10 +1,19 @@
 import { readProtected, writeProtected, clearProtected } from './secureTrackStore';
+import { apiRequest } from '@/services/apiClient';
 
 export type Assessments = 'cas' | 'symptom';
 export interface Answers { component: string; question: string; answer: string; points?: number }
 export interface Result { id: string; version: 1; type: Assessments; score?: number; answers: Answers[]; date: string }
 export interface Results { cas: Result[]; symptom: Result[] }
 export interface Draft { version: 1; choices: (string | null)[]; index: number; reviewing: boolean }
+
+type ApiResult = {
+  id: string;
+  type: Assessments;
+  score: number | null;
+  answers: Answers[];
+  date: string;
+};
 
 // A date-filtered history may confirm an individual deletion, never a category-wide deletion.
 export function confirmRemovalInScope(id: string | undefined, recentOnly: boolean, confirm: () => void): void {
@@ -43,6 +52,73 @@ export function isResult(value: unknown, type: Assessments): value is Result {
       value.answers.every(a => a.points === 0 || a.points === 1) &&
       value.score === value.answers.reduce((sum, a) => sum + Number(a.points), 0) : value.score === undefined);
 }
+function fromApi(value: ApiResult): Result {
+  const result: Result = {
+    id: value.id,
+    version: 1,
+    type: value.type,
+    ...(value.score === null ? {} : { score: value.score }),
+    answers: value.answers,
+    date: value.date,
+  };
+  if (!isResult(result, result.type)) {
+    throw new Error('The API returned an invalid assessment result.');
+  }
+  return result;
+}
+async function submitRemote(token: string, result: Result): Promise<Result> {
+  if (!isResult(result, result.type)) {
+    throw new Error('Assessment result is invalid.');
+  }
+  const saved = await apiRequest<ApiResult>('/track/assessments', {
+    method: 'POST',
+    token,
+    body: {
+      type: result.type,
+      ...(result.score === undefined ? {} : { score: result.score }),
+      answers: result.answers,
+      date: result.date,
+    },
+  });
+  return fromApi(saved);
+}
+async function listRemote(token: string): Promise<Results> {
+  const values = await apiRequest<ApiResult[]>(
+    '/track/assessments',
+    { token },
+  );
+  if (!Array.isArray(values)) {
+    throw new Error('The API returned invalid assessment history.');
+  }
+  const results: Results = { cas: [], symptom: [] };
+  for (const value of values) {
+    const result = fromApi(value);
+    results[result.type].push(result);
+  }
+  return results;
+}
+async function getRemote(
+  token: string,
+  id: string,
+): Promise<Result> {
+  const result = await apiRequest<ApiResult>(
+    `/track/assessments/${encodeURIComponent(id)}`,
+    { token },
+  );
+  return fromApi(result);
+}
+function removeRemote(token: string, id: string) {
+  return apiRequest<{ deletedCount: number }>(
+    `/track/assessments/${encodeURIComponent(id)}`,
+    { method: 'DELETE', token },
+  );
+}
+function clearRemote(token: string, type: Assessments) {
+  return apiRequest<{ deletedCount: number }>(
+    `/track/assessments?type=${encodeURIComponent(type)}`,
+    { method: 'DELETE', token },
+  );
+}
 async function read(owner: string): Promise<Snapshot> {
   const value = await readProtected(owner);
   if (value === null) return empty();
@@ -80,4 +156,18 @@ async function saveDraft(owner: string, type: Assessments, draft: Draft) {
 async function clearDraft(owner: string, type: Assessments) {
   return serial(owner, async () => { const current = await read(owner); delete current.drafts[type]; await writeProtected(owner, current, true); });
 }
-export const ResultStorage = { getAll, get, save, remove, clearAll, getDraft, saveDraft, clearDraft };
+export const ResultStorage = {
+  getAll,
+  get,
+  save,
+  remove,
+  clearAll,
+  getDraft,
+  saveDraft,
+  clearDraft,
+  submitRemote,
+  listRemote,
+  getRemote,
+  removeRemote,
+  clearRemote,
+};

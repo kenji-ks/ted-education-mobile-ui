@@ -5,7 +5,10 @@ import { AppText as Text } from '@/components/ui/AppText';
 import AppButton from '@/components/ui/app-button';
 import { theme } from '@/constants/theme';
 import { useLanguage } from '@/i18n/LanguageContext';
-import { sessionGeneration } from '@/services/sessionTokens';
+import {
+  getValidAccessToken,
+  sessionGeneration,
+} from '@/services/sessionTokens';
 import { ResultStorage, type Assessments, type Draft } from './resultstorage';
 import { makeResult, validDraft, type Question } from './assessmentModel';
 import { AccountGate, TrackPage, TrackTitle, TrackText, trackPath } from './TrackUI';
@@ -71,10 +74,30 @@ function Flow({ owner, epoch, type, questions }: { owner: string; epoch: number;
     try {
       const id = resultId.current ?? (resultId.current = `${Date.now()}-${++sequence}-${Math.random().toString(36).slice(2)}`);
       const result = makeResult(type, questions, draft.choices, id, new Date().toISOString());
-      await ResultStorage.save(owner, result);
+      const token = await getValidAccessToken();
+      if (!token) {
+        throw new Error('Sign in to save assessment results.');
+      }
+      const saved = await ResultStorage.submitRemote(
+        token,
+        result,
+      );
       if (!current()) return;
       completed.current = true;
-      router.replace({ pathname: type === 'cas' ? '/track/assessment/casresult' : '/track/sassessment/symptomresult', params: { id } });
+      let draftCleanupFailed = false;
+      try {
+        await ResultStorage.clearDraft(owner, type);
+      } catch {
+        draftCleanupFailed = true;
+      }
+      if (!current()) return;
+      router.replace({ pathname: type === 'cas' ? '/track/assessment/casresult' : '/track/sassessment/symptomresult', params: { id: saved.id } });
+      if (draftCleanupFailed) {
+        Alert.alert(
+          t('Assessment saved'),
+          t('The result was uploaded, but the local draft could not be cleared.'),
+        );
+      }
     } catch (error) { if (current()) Alert.alert(t('Unable to save assessment'), error instanceof Error ? t(error.message) : t('Please try again.')); }
     finally { lock.current = false; if (current()) setBusy(false); }
   }

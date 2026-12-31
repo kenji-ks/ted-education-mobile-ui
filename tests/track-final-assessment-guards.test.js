@@ -5,6 +5,7 @@ let mockEpoch = 1;
 let mockLoading = false;
 let mockSearchParams = {};
 const mockData = new Map();
+const mockRemoteResults = new Map();
 jest.mock('expo-router', () => ({
   Stack:{Screen:()=>null}, useRouter:()=>mockRouter,
   useLocalSearchParams:()=>mockSearchParams,
@@ -17,7 +18,10 @@ jest.mock('expo-secure-store', () => ({
   deleteItemAsync:jest.fn(async k=>{mockData.delete(k);}),
 }));
 jest.mock('../src/contexts/SessionContext',()=>({useSession:()=>({user:mockOwner?{id:mockOwner}:null,loading:mockLoading,isAuthenticated:Boolean(mockOwner)})}));
-jest.mock('../src/services/sessionTokens',()=>({sessionGeneration:()=>mockEpoch}));
+jest.mock('../src/services/sessionTokens',()=>({
+  sessionGeneration:()=>mockEpoch,
+  getValidAccessToken:jest.fn(async()=> 'test-access-token'),
+}));
 jest.mock('../src/i18n/LanguageContext',()=>{const t=k=>k;return {useLanguage:()=>({t})};});
 jest.mock('../src/components/ui/AppText',()=>({AppText:require('react-native').Text}));
 const mockRadios = new Map();
@@ -49,6 +53,7 @@ const React = require('react');
 const {Alert} = require('react-native');
 const {act,fireEvent,render,waitFor} = require('@testing-library/react-native');
 const {ResultStorage:s} = require('../src/features/track/resultstorage');
+const {makeResult} = require('../src/features/track/assessmentModel');
 // Observe the real button's callback before a busy render disables native presses.
 // The real AppButton is still rendered; no React state or locks are mocked.
 const mockButtons = new Map();
@@ -78,6 +83,33 @@ const text=async(view,value)=>waitFor(()=>expect(view.getByText(value)).toBeTrut
 const press=async(view,value)=>fireEvent.press(view.getByText(value));
 beforeEach(()=>{
   mockData.clear(); mockButtons.clear(); mockRadios.clear(); mockOwner=owner; mockEpoch=1; mockLoading=false; mockSearchParams={};
+  mockRemoteResults.clear();
+  jest.spyOn(s,'submitRemote').mockImplementation(async(_token,result)=>{
+    const saved={...result,id:`server-${result.id}`};
+    mockRemoteResults.set(saved.id,saved);
+    return saved;
+  });
+  jest.spyOn(s,'listRemote').mockImplementation(async()=>{
+    const results={cas:[],symptom:[]};
+    for(const result of mockRemoteResults.values()) results[result.type].push(result);
+    return results;
+  });
+  jest.spyOn(s,'getRemote').mockImplementation(async(_token,id)=>{
+    const result=mockRemoteResults.get(id);
+    if(!result) throw new Error('Result not found.');
+    return result;
+  });
+  jest.spyOn(s,'removeRemote').mockImplementation(async(_token,id)=>{
+    const deletedCount=mockRemoteResults.delete(id)?1:0;
+    return {deletedCount};
+  });
+  jest.spyOn(s,'clearRemote').mockImplementation(async(_token,type)=>{
+    let deletedCount=0;
+    for(const [id,result] of mockRemoteResults) {
+      if(result.type===type) { mockRemoteResults.delete(id); deletedCount++; }
+    }
+    return {deletedCount};
+  });
   jest.spyOn(Alert,'alert').mockImplementation(()=>{});
 });
 
@@ -111,11 +143,11 @@ describe('queued assessment events and transactional guards', () => {
     await text(v, 'Submit');
     const submit = queuedButton('Submit');
     const pending = deferred();
-    const save = jest.spyOn(s, 'save').mockReturnValueOnce(pending.promise);
+    const save = jest.spyOn(s, 'submitRemote').mockReturnValueOnce(pending.promise);
     await act(async () => { submit(); submit(); });
     expect(save).toHaveBeenCalledTimes(1);
     expect(mockRouter.replace).not.toHaveBeenCalled();
-    await act(async () => { pending.resolve(); });
+    await act(async () => { pending.resolve(makeResult('cas', questions, ['Yes', 'No'], 'server-result', '2026-12-01')); });
     await waitFor(() => expect(mockRouter.replace).toHaveBeenCalledTimes(1));
     await act(async () => { submit(); });
     expect(save).toHaveBeenCalledTimes(1);
@@ -128,7 +160,7 @@ describe('queued assessment events and transactional guards', () => {
     await text(v, 'Submit');
     const submit = queuedButton('Submit');
     const previous = queuedButton('Previous');
-    const save = jest.spyOn(s, 'save');
+    const save = jest.spyOn(s, 'submitRemote');
     const checkpoint = jest.spyOn(s, 'saveDraft');
     mockEpoch++;
     await act(async () => { previous(); submit(); });

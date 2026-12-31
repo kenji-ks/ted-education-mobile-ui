@@ -4,7 +4,10 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useRouter } from 'expo-router';
 import AppButton from '@/components/ui/app-button';
 import { theme } from '@/constants/theme';
-import { sessionGeneration } from '@/services/sessionTokens';
+import {
+  getValidAccessToken,
+  sessionGeneration,
+} from '@/services/sessionTokens';
 import { useLanguage } from '@/i18n/LanguageContext';
 import { AccountGate, TrackTitle, TrackText, trackPath } from '@/features/track/TrackUI';
 import { ResultAnswers } from '@/features/track/AssessmentResult';
@@ -18,6 +21,8 @@ function History({ owner, epoch }: { owner: string; epoch: number }) {
   const recentOnly = recentCutoff !== null;
   const [results, setResults] = useState<Results | null>(null);
   const [failedAttempt, setFailedAttempt] = useState<number | null>(null);
+  const [serverIds, setServerIds] = useState<Set<string>>(new Set());
+  const [historyNotice, setHistoryNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(0);
   const error = failedAttempt === retry;
@@ -25,13 +30,73 @@ function History({ owner, epoch }: { owner: string; epoch: number }) {
   const lock = useRef(false);
   const active = useRef(false);
   const current = useCallback(() => active.current && sessionGeneration() === epoch, [epoch]);
+
+  const loadResults = useCallback(async () => {
+    let local: Results = { cas: [], symptom: [] };
+    let localReadFailed = false;
+    try {
+      local = await ResultStorage.getAll(owner);
+    } catch {
+      localReadFailed = true;
+    }
+
+    if (!current()) return;
+    setResults(local);
+
+    try {
+      const token = await getValidAccessToken();
+      if (!token) {
+        throw new Error('Sign in to sync assessment results.');
+      }
+      const remote = await ResultStorage.listRemote(token);
+      if (!current()) return;
+
+      const remoteIds = new Set(
+        [...remote.cas, ...remote.symptom].map(result => result.id),
+      );
+      const hasLocalOnlyResults = [
+        ...local.cas,
+        ...local.symptom,
+      ].some(result => !remoteIds.has(result.id));
+
+      setServerIds(remoteIds);
+      setResults({
+        cas: [
+          ...remote.cas,
+          ...local.cas.filter(result => !remoteIds.has(result.id)),
+        ],
+        symptom: [
+          ...remote.symptom,
+          ...local.symptom.filter(result => !remoteIds.has(result.id)),
+        ],
+      });
+      setFailedAttempt(null);
+      setHistoryNotice(
+        localReadFailed
+          ? 'Some older on-device results could not be loaded.'
+          : hasLocalOnlyResults
+            ? 'Older on-device results stay on this device; newly submitted results sync to your account.'
+            : null,
+      );
+    } catch {
+      if (!current()) return;
+      setServerIds(new Set());
+      setFailedAttempt(retry);
+      setHistoryNotice(
+        localReadFailed
+          ? 'Account history is unavailable and on-device history could not be read.'
+          : 'Account history is unavailable. Showing only on-device results.',
+      );
+    }
+  }, [current, owner, retry]);
+
   useFocusEffect(useCallback(() => {
-    let valid = true; active.current = true;
+    active.current = true;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => { router.dismissTo(trackPath); return true; });
-    setResults(null); setFailedAttempt(null); setExpanded(null);
-    void ResultStorage.getAll(owner).then(r => { if (valid && current()) setResults(r); }).catch(() => { if (valid && current()) setFailedAttempt(retry); });
-    return () => { valid = false; active.current = false; sub.remove(); };
-  }, [owner, retry, current, router]));
+    setResults(null); setFailedAttempt(null); setExpanded(null); setServerIds(new Set()); setHistoryNotice(null);
+    void loadResults();
+    return () => { active.current = false; sub.remove(); };
+  }, [loadResults, current, router]));
   function confirmRemove(id?: string) {
     confirmRemovalInScope(id, recentOnly, () => {
       const target = type;
@@ -41,7 +106,24 @@ function History({ owner, epoch }: { owner: string; epoch: number }) {
   async function remove(target: Assessments, id?: string) {
     if (!current() || lock.current) return;
     lock.current = true; setBusy(true);
-    try { await ResultStorage.remove(owner, target, id); const r = await ResultStorage.getAll(owner); if (current()) { setResults(r); setExpanded(null); } }
+    try {
+      if (id && serverIds.has(id)) {
+        const token = await getValidAccessToken();
+        if (!token) {
+          throw new Error('Sign in to delete assessment results.');
+        }
+        await ResultStorage.removeRemote(token, id);
+      } else if (!id) {
+        const token = await getValidAccessToken();
+        if (!token) {
+          throw new Error('Sign in to delete assessment results.');
+        }
+        await ResultStorage.clearRemote(token, target);
+      }
+      await ResultStorage.remove(owner, target, id);
+      await loadResults();
+      if (current()) setExpanded(null);
+    }
     catch (error) { if (current()) { Alert.alert(t('Unable to delete results'), error instanceof Error ? t(error.message) : t('Please try again.')); setRetry(n => n + 1); } }
     finally { lock.current = false; if (current()) setBusy(false); }
   }
@@ -63,7 +145,7 @@ function History({ owner, epoch }: { owner: string; epoch: number }) {
   }
   return <SafeAreaView style={styles.page} edges={['top','bottom']}>
     <FlatList data={records} keyExtractor={r => r.id} contentContainerStyle={styles.content}
-      ListHeaderComponent={<View style={styles.header}><TrackTitle>Assessment History</TrackTitle><AppButton title="Back to Track" variant="secondary" onPress={() => router.dismissTo(trackPath)} /><TrackText>Only records saved by this account on this device are shown. Older unassigned records are not displayed.</TrackText><View style={styles.header}><AppButton title="CAS Assessment" variant={type === 'cas' ? 'primary' : 'secondary'} onPress={() => { setType('cas'); setExpanded(null); }} disabled={busy}/><AppButton title="Symptom Assessment" variant={type === 'symptom' ? 'primary' : 'secondary'} onPress={() => { setType('symptom'); setExpanded(null); }} disabled={busy}/></View><AppButton title={recentOnly ? 'Show all dates' : 'Show last 30 days'} variant="secondary" disabled={busy} onPress={() => {setRecentCutoff(recentOnly ? null : Date.now() - 30 * 86400000); setExpanded(null);}} />{type === 'cas' && trend.length > 1 && <View style={styles.card}><TrackTitle>Recent self-reported scores</TrackTitle>{trend.map(r=><TrackText key={r.id}>{`${new Date(r.date).toLocaleDateString()}: ${r.score}/${r.answers.length}`}</TrackText>)}</View>}{!recentOnly && (results?.[type].length ?? 0) > 0 && <AppButton title="Delete results of this type" variant="secondary" disabled={busy} onPress={() => confirmRemove()} />}</View>}
+      ListHeaderComponent={<View style={styles.header}><TrackTitle>Assessment History</TrackTitle><AppButton title="Back to Track" variant="secondary" onPress={() => router.dismissTo(trackPath)} />{historyNotice && <TrackText>{historyNotice}</TrackText>}<TrackText>Submitted assessment results sync to your signed-in account. Older on-device results are kept here and are not uploaded automatically.</TrackText><View style={styles.header}><AppButton title="CAS Assessment" variant={type === 'cas' ? 'primary' : 'secondary'} onPress={() => { setType('cas'); setExpanded(null); }} disabled={busy}/><AppButton title="Symptom Assessment" variant={type === 'symptom' ? 'primary' : 'secondary'} onPress={() => { setType('symptom'); setExpanded(null); }} disabled={busy}/></View><AppButton title={recentOnly ? 'Show all dates' : 'Show last 30 days'} variant="secondary" disabled={busy} onPress={() => {setRecentCutoff(recentOnly ? null : Date.now() - 30 * 86400000); setExpanded(null);}} />{type === 'cas' && trend.length > 1 && <View style={styles.card}><TrackTitle>Recent self-reported scores</TrackTitle>{trend.map(r=><TrackText key={r.id}>{`${new Date(r.date).toLocaleDateString()}: ${r.score}/${r.answers.length}`}</TrackText>)}</View>}{!recentOnly && (results?.[type].length ?? 0) > 0 && <AppButton title="Delete results of this type" variant="secondary" disabled={busy} onPress={() => confirmRemove()} />}</View>}
       ListEmptyComponent={error ? <View style={styles.header}><TrackText>Unable to load saved results.</TrackText><AppButton title="Retry" onPress={() => setRetry(n => n+1)} /><AppButton title="Delete all local assessments and drafts" variant="secondary" disabled={busy} onPress={resetDamaged} /></View> : results === null ? <ActivityIndicator accessibilityLabel="Loading results" /> : <TrackText>No saved results yet.</TrackText>}
       renderItem={({ item }) => <View style={styles.card}><TrackText>{new Date(item.date).toLocaleString()}</TrackText>{item.score !== undefined && <TrackText>{`Self-reported score: ${item.score}/${item.answers.length}`}</TrackText>}<AppButton title={expanded === item.id ? 'Hide answers' : 'View answers'} variant="secondary" onPress={() => setExpanded(expanded === item.id ? null : item.id)} />{expanded === item.id && <><ResultAnswers result={item}/><AppButton title="Share result" onPress={() => share(item)} disabled={busy}/><AppButton title="Delete this result" variant="secondary" onPress={() => confirmRemove(item.id)} disabled={busy}/></>}</View>}/>
   </SafeAreaView>;

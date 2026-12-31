@@ -9,6 +9,7 @@ const mockRouter = {
 let mockOwner = "owner-a";
 let mockEpoch = 1;
 const mockSecureValues = new Map();
+const mockRemoteResults = new Map();
 const mockSet = jest.fn(async (k,v) => { mockSecureValues.set(k,v); });
 const mockTabScreens = [];
 let mockSearchParams = {};
@@ -43,7 +44,10 @@ jest.mock('expo-secure-store', () => ({
   deleteItemAsync: jest.fn(async k => { mockSecureValues.delete(k); }),
 }));
 jest.mock('../src/contexts/SessionContext', () => ({ useSession: () => ({ user: mockOwner ? { id: mockOwner } : null, loading: false, isAuthenticated: Boolean(mockOwner) }) }));
-jest.mock('../src/services/sessionTokens', () => ({ sessionGeneration: () => mockEpoch }));
+jest.mock('../src/services/sessionTokens', () => ({
+  sessionGeneration: () => mockEpoch,
+  getValidAccessToken: jest.fn(async () => 'test-access-token'),
+}));
 
 jest.mock('../src/components/ui/section-header', () => ({
   __esModule: true,
@@ -105,6 +109,35 @@ const result = (id, answer = 'Yes') => makeResult('cas', [question], [answer], i
 beforeEach(() => {
   jest.clearAllMocks();
   mockSecureValues.clear(); mockOwner = 'owner-a'; mockEpoch = 1; mockSearchParams = {};
+  mockRemoteResults.clear();
+  jest.spyOn(ResultStorage, 'submitRemote').mockImplementation(async (_token, value) => {
+    const saved = { ...value, id: `server-${value.id}` };
+    mockRemoteResults.set(saved.id, saved);
+    return saved;
+  });
+  jest.spyOn(ResultStorage, 'listRemote').mockImplementation(async () => {
+    const results = { cas: [], symptom: [] };
+    for (const value of mockRemoteResults.values()) results[value.type].push(value);
+    return results;
+  });
+  jest.spyOn(ResultStorage, 'getRemote').mockImplementation(async (_token, id) => {
+    const saved = mockRemoteResults.get(id);
+    if (!saved) throw new Error('Result not found.');
+    return saved;
+  });
+  jest.spyOn(ResultStorage, 'removeRemote').mockImplementation(async (_token, id) => ({
+    deletedCount: mockRemoteResults.delete(id) ? 1 : 0,
+  }));
+  jest.spyOn(ResultStorage, 'clearRemote').mockImplementation(async (_token, type) => {
+    let deletedCount = 0;
+    for (const [id, value] of mockRemoteResults) {
+      if (value.type === type) {
+        mockRemoteResults.delete(id);
+        deletedCount++;
+      }
+    }
+    return { deletedCount };
+  });
   mockSet.mockImplementation(async (k,v) => { mockSecureValues.set(k,v); });
   jest.spyOn(Alert, 'alert').mockImplementation(() => {});
 });
@@ -174,7 +207,8 @@ describe('assessment navigation', () => {
     for(let i=1;i<10;i++) await choose(view,'Yes',i===9?'Review answers':'Next', i===9?'Submit':`Question ${i+2}/10`);
     await fireEvent.press(view.getByText('Submit'));
     await waitFor(() => expect(router.replace).toHaveBeenCalledWith({pathname:'/track/assessment/casresult',params:{id:expect.any(String)}}));
-    const saved = (await ResultStorage.getAll('owner-a')).cas[0];
+    expect((await ResultStorage.getAll('owner-a')).cas).toHaveLength(0);
+    const saved = (await ResultStorage.listRemote('test-access-token')).cas[0];
     expect(saved.score).toBe(9); expect(saved.answers[0].answer).toBe('No');
     await view.unmount();
     mockSearchParams = {id:saved.id};
@@ -200,14 +234,14 @@ describe('assessment navigation', () => {
     await ResultStorage.save('owner-b',result('foreign'));
     mockSearchParams = { id:'foreign', answers:'{broken' };
     const view = await render(React.createElement(CasResults));
-    await waitFor(() => expect(view.getByText('Result not available')).toBeTruthy());
+    await waitFor(() => expect(view.getByText('Unable to load result')).toBeTruthy());
     expect(view.queryByText('Pain?')).toBeNull();
     await view.unmount();
     const symptom = await render(React.createElement(SymptomResults));
-    await waitFor(() => expect(symptom.getByText('Result not available')).toBeTruthy());
+    await waitFor(() => expect(symptom.getByText('Unable to load result')).toBeTruthy());
   });
   test('history collapses answers and allows individual deletion', async () => {
-    await ResultStorage.save('owner-a',result('1'));
+    await ResultStorage.submitRemote('test-access-token',result('1'));
     const view = await render(React.createElement(ResultsReview));
     await waitFor(() => expect(view.getByText('View answers')).toBeTruthy());
     expect(view.queryByText('Pain?')).toBeNull();

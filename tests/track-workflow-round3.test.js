@@ -5,6 +5,7 @@ let mockEpoch = 1;
 let mockLoading = false;
 let mockSearchParams = {};
 const mockData = new Map();
+const mockRemoteResults = new Map();
 jest.mock('expo-router', () => ({
   Stack:{Screen:()=>null}, useRouter:()=>mockRouter,
   useLocalSearchParams:()=>mockSearchParams,
@@ -17,7 +18,10 @@ jest.mock('expo-secure-store', () => ({
   deleteItemAsync:jest.fn(async k=>{mockData.delete(k);}),
 }));
 jest.mock('../src/contexts/SessionContext',()=>({useSession:()=>({user:mockOwner?{id:mockOwner}:null,loading:mockLoading,isAuthenticated:Boolean(mockOwner)})}));
-jest.mock('../src/services/sessionTokens',()=>({sessionGeneration:()=>mockEpoch}));
+jest.mock('../src/services/sessionTokens',()=>({
+  sessionGeneration:()=>mockEpoch,
+  getValidAccessToken:jest.fn(async()=> 'test-access-token'),
+}));
 jest.mock('../src/i18n/LanguageContext',()=>{const t=k=>k;return {useLanguage:()=>({t})};});
 jest.mock('../src/components/ui/AppText',()=>({AppText:require('react-native').Text}));
 const React = require('react');
@@ -47,6 +51,33 @@ const confirm=async(label)=>{
 };
 beforeEach(()=>{
   mockData.clear(); mockOwner=owner; mockEpoch=1; mockLoading=false; mockSearchParams={};
+  mockRemoteResults.clear();
+  jest.spyOn(s,'submitRemote').mockImplementation(async(_token,result)=>{
+    const saved={...result,id:`server-${result.id}`};
+    mockRemoteResults.set(saved.id,saved);
+    return saved;
+  });
+  jest.spyOn(s,'listRemote').mockImplementation(async()=>{
+    const results={cas:[],symptom:[]};
+    for(const result of mockRemoteResults.values()) results[result.type].push(result);
+    return results;
+  });
+  jest.spyOn(s,'getRemote').mockImplementation(async(_token,id)=>{
+    const result=mockRemoteResults.get(id);
+    if(!result) throw new Error('Result not found.');
+    return result;
+  });
+  jest.spyOn(s,'removeRemote').mockImplementation(async(_token,id)=>{
+    const deletedCount=mockRemoteResults.delete(id)?1:0;
+    return {deletedCount};
+  });
+  jest.spyOn(s,'clearRemote').mockImplementation(async(_token,type)=>{
+    let deletedCount=0;
+    for(const [id,result] of mockRemoteResults) {
+      if(result.type===type) { mockRemoteResults.delete(id); deletedCount++; }
+    }
+    return {deletedCount};
+  });
   jest.spyOn(Alert,'alert').mockImplementation(()=>{});
 });
 
@@ -69,7 +100,7 @@ describe('remaining assessment failure paths',()=>{
   test('submit rejects non-Error and never navigates',async()=>{
     await s.saveDraft(owner,'cas',draft);
     const v=await quiz('cas');await text(v,'Submit');
-    jest.spyOn(s,'save').mockRejectedValueOnce('failure');
+    jest.spyOn(s,'submitRemote').mockRejectedValueOnce('failure');
     await press(v,'Submit');await waitFor(()=>expect(Alert.alert).toHaveBeenCalledWith('Unable to save assessment','Please try again.'));
     expect(mockRouter.replace).not.toHaveBeenCalled();
   });
@@ -83,7 +114,7 @@ describe('remaining assessment failure paths',()=>{
   test('session changes during submit prevent stale navigation',async()=>{
     await s.saveDraft(owner,'cas',draft);
     const v=await quiz('cas');await text(v,'Submit');
-    const pending=deferred();jest.spyOn(s,'save').mockReturnValueOnce(pending.promise);
+    const pending=deferred();jest.spyOn(s,'submitRemote').mockReturnValueOnce(pending.promise);
     await press(v,'Submit');mockEpoch++;await act(async()=>pending.resolve());
     expect(mockRouter.replace).not.toHaveBeenCalled();
   });
@@ -127,6 +158,7 @@ describe('remaining history failure paths',()=>{
   });
   test('reset failure is visible and can retry',async()=>{
     jest.spyOn(s,'getAll').mockRejectedValueOnce(new Error('read failed'));
+    jest.spyOn(s,'listRemote').mockRejectedValueOnce(new Error('network failure'));
     jest.spyOn(s,'clearAll').mockRejectedValueOnce(new Error('clear failed'));
     const v=await render(el(History));await text(v,'Unable to load saved results.');
     await press(v,'Delete all local assessments and drafts');await confirm('Delete');
@@ -145,7 +177,7 @@ describe('remaining history failure paths',()=>{
     expect(Alert.alert).not.toHaveBeenCalled();
   });
   test('hardware back on history returns to Track',async()=>{
-    const back=hardware();const v=await render(el(History));await text(v,'No saved results yet.');
+    const back=hardware();    const v=await render(el(History));await text(v,'No saved results yet.');
     await act(async()=>expect(back.mock.calls.at(-1)[1]()).toBe(true));
     expect(mockRouter.dismissTo).toHaveBeenCalledWith('/(tabs)/track');
   });
@@ -165,7 +197,7 @@ describe('final assessment lifecycle checks', () => {
   test('late submit rejection cannot alert a replacement session', async () => {
     await s.saveDraft(owner,'cas',draft);
     const v=await quiz('cas');await text(v,'Submit');
-    const pending=deferred();jest.spyOn(s,'save').mockReturnValueOnce(pending.promise);
+    const pending=deferred();jest.spyOn(s,'submitRemote').mockReturnValueOnce(pending.promise);
     await press(v,'Submit');mockEpoch++;
     await act(async()=>pending.reject(new Error('late')));
     expect(Alert.alert).not.toHaveBeenCalled();expect(mockRouter.replace).not.toHaveBeenCalled();
@@ -210,6 +242,7 @@ describe('final history lifecycle checks', () => {
   });
   test('stale damaged-storage reset confirmation cannot delete data', async () => {
     jest.spyOn(s,'getAll').mockRejectedValueOnce(new Error('bad'));
+    jest.spyOn(s,'listRemote').mockRejectedValueOnce(new Error('network failure'));
     const clear=jest.spyOn(s,'clearAll');
     const v=await render(el(History));await text(v,'Unable to load saved results.');
     await press(v,'Delete all local assessments and drafts');mockEpoch++;await confirm('Delete');
@@ -217,6 +250,7 @@ describe('final history lifecycle checks', () => {
   });
   test.each([true,false])('late damaged-storage reset cannot update replacement session (%s)', async success => {
     jest.spyOn(s,'getAll').mockRejectedValueOnce(new Error('bad'));
+    jest.spyOn(s,'listRemote').mockRejectedValueOnce(new Error('network failure'));
     const pending=deferred();jest.spyOn(s,'clearAll').mockReturnValueOnce(pending.promise);
     const v=await render(el(History));await text(v,'Unable to load saved results.');
     await press(v,'Delete all local assessments and drafts');await confirm('Delete');

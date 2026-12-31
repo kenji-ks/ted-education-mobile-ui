@@ -5,6 +5,7 @@ let mockEpoch = 1;
 let mockLoading = false;
 let mockSearchParams = {};
 const mockData = new Map();
+const mockRemoteResults = new Map();
 jest.mock('expo-router', () => ({
   Stack:{Screen:()=>null}, useRouter:()=>mockRouter,
   useLocalSearchParams:()=>mockSearchParams,
@@ -17,7 +18,10 @@ jest.mock('expo-secure-store', () => ({
   deleteItemAsync:jest.fn(async k=>{mockData.delete(k);}),
 }));
 jest.mock('../src/contexts/SessionContext',()=>({useSession:()=>({user:mockOwner?{id:mockOwner}:null,loading:mockLoading,isAuthenticated:Boolean(mockOwner)})}));
-jest.mock('../src/services/sessionTokens',()=>({sessionGeneration:()=>mockEpoch}));
+jest.mock('../src/services/sessionTokens',()=>({
+  sessionGeneration:()=>mockEpoch,
+  getValidAccessToken:jest.fn(async()=> 'test-access-token'),
+}));
 jest.mock('../src/i18n/LanguageContext',()=>{const t=k=>k;return {useLanguage:()=>({t})};});
 jest.mock('../src/components/ui/AppText',()=>({AppText:require('react-native').Text}));
 const React = require('react');
@@ -47,6 +51,33 @@ const confirm=async(label)=>{
 };
 beforeEach(()=>{
   mockData.clear(); mockOwner=owner; mockEpoch=1; mockLoading=false; mockSearchParams={};
+  mockRemoteResults.clear();
+  jest.spyOn(s,'submitRemote').mockImplementation(async(_token,result)=>{
+    const saved={...result,id:`server-${result.id}`};
+    mockRemoteResults.set(saved.id,saved);
+    return saved;
+  });
+  jest.spyOn(s,'listRemote').mockImplementation(async()=>{
+    const results={cas:[],symptom:[]};
+    for(const result of mockRemoteResults.values()) results[result.type].push(result);
+    return results;
+  });
+  jest.spyOn(s,'getRemote').mockImplementation(async(_token,id)=>{
+    const result=mockRemoteResults.get(id);
+    if(!result) throw new Error('Result not found.');
+    return result;
+  });
+  jest.spyOn(s,'removeRemote').mockImplementation(async(_token,id)=>{
+    const deletedCount=mockRemoteResults.delete(id)?1:0;
+    return {deletedCount};
+  });
+  jest.spyOn(s,'clearRemote').mockImplementation(async(_token,type)=>{
+    let deletedCount=0;
+    for(const [id,result] of mockRemoteResults) {
+      if(result.type===type) { mockRemoteResults.delete(id); deletedCount++; }
+    }
+    return {deletedCount};
+  });
   jest.spyOn(Alert,'alert').mockImplementation(()=>{});
 });
 describe('assessment edge workflows',()=>{
@@ -132,16 +163,20 @@ describe('assessment edge workflows',()=>{
     await press(view,'No'); await press(view,'Review answers'); await text(view,'Submit');
     await press(view,'Previous'); await text(view,'Question 2/2');
     await press(view,'Review answers'); await text(view,'Submit');
-    jest.spyOn(s,'save').mockRejectedValueOnce(new Error('write failed'));
+    const submit=jest.spyOn(s,'submitRemote').mockRejectedValueOnce(new Error('write failed'));
     await press(view,'Submit');
     await waitFor(()=>expect(Alert.alert).toHaveBeenCalledWith('Unable to save assessment','write failed'));
     expect(mockRouter.replace).not.toHaveBeenCalled();
     await press(view,'Submit');
     await waitFor(()=>expect(mockRouter.replace).toHaveBeenCalledWith({pathname:'/track/sassessment/symptomresult',params:{id:expect.any(String)}}));
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit).toHaveBeenLastCalledWith('test-access-token',expect.objectContaining({type:'symptom',answers:expect.arrayContaining([expect.objectContaining({answer:'No'})])}));
     const results=await s.getAll(owner);
-    expect(results.symptom).toHaveLength(1);
-    expect(results.symptom[0].answers.map(a=>a.answer)).toEqual(['No','No']);
-    expect(results.symptom[0]).not.toHaveProperty('score');
+    expect(results.symptom).toHaveLength(0);
+    const remote=await s.listRemote('test-access-token');
+    expect(remote.symptom).toHaveLength(1);
+    expect(remote.symptom[0].answers.map(a=>a.answer)).toEqual(['No','No']);
+    expect(remote.symptom[0]).not.toHaveProperty('score');
     expect(await s.getDraft(owner,'symptom')).toBeNull();
     await press(view,'Exit assessment');
     expect(mockRouter.dismissTo).toHaveBeenCalledWith('/(tabs)/track');
@@ -174,7 +209,7 @@ describe('assessment edge workflows',()=>{
     const old=makeResult('cas',questions,['Yes','No'],'old','2000-01-01');
     const recent=makeResult('cas',questions,['Yes','Yes'],'recent',new Date().toISOString());
     const symptom=makeResult('symptom',questions,['No','Yes'],'symptom',new Date().toISOString());
-    await s.save(owner,old); await s.save(owner,recent); await s.save(owner,symptom);
+    await s.save(owner,old); await s.save(owner,recent); await s.submitRemote('test-access-token',symptom);
     const share=jest.spyOn(Share,'share').mockResolvedValue({action:'sharedAction'});
     const view=await render(el(History)); await text(view,'Recent self-reported scores');
     expect(view.getAllByText('View answers')).toHaveLength(2);
@@ -190,6 +225,7 @@ describe('assessment edge workflows',()=>{
     await press(view,'Hide answers'); expect(view.queryByText('Pain?')).toBeNull();
     await press(view,'Delete results of this type'); await confirm('Delete'); await text(view,'No saved results yet.');
     expect((await s.getAll(owner)).cas).toHaveLength(2);
+    expect((await s.listRemote('test-access-token')).symptom).toHaveLength(0);
     await press(view,'CAS Assessment'); await text(view,'Recent self-reported scores');
     await press(view,'Back to Track'); expect(mockRouter.dismissTo).toHaveBeenCalledWith('/(tabs)/track');
   });
@@ -212,6 +248,7 @@ describe('history error recovery',()=>{
     const saved=makeResult('cas',questions,['Yes','No'],'saved','2026-12-01');
     await s.save(owner,saved);
     jest.spyOn(s,'getAll').mockRejectedValueOnce(new Error('read failure'));
+    jest.spyOn(s,'listRemote').mockRejectedValueOnce(new Error('network failure'));
     const view=await render(el(History)); await text(view,'Unable to load saved results.');
     await press(view,'Retry'); await text(view,'View answers');
     expect(await s.getAll(owner)).toEqual({cas:[saved],symptom:[]});
@@ -221,6 +258,7 @@ describe('history error recovery',()=>{
     const saved=makeResult('cas',questions,['Yes','No'],'other','2026-12-01');
     await s.save('other-owner',saved);
     mockData.set(base+'.active','a'); mockData.set(base+'.a.count','1'); mockData.set(base+'.a.0','{broken');
+    jest.spyOn(s,'listRemote').mockRejectedValueOnce(new Error('network failure'));
     const view=await render(el(History)); await text(view,'Unable to load saved results.');
     await press(view,'Delete all local assessments and drafts');
     await confirm('Delete'); await text(view,'No saved results yet.');

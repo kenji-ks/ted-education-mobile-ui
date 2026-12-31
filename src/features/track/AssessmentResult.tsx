@@ -4,6 +4,7 @@ import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-rou
 import AppButton from '@/components/ui/app-button';
 import { theme } from '@/constants/theme';
 import { ResultStorage, type Assessments, type Result } from './resultstorage';
+import { getValidAccessToken } from '@/services/sessionTokens';
 import { AccountGate, TrackPage, TrackTitle, TrackText, trackPath, historyPath } from './TrackUI';
 export function ResultAnswers({ result }: { result: Result }) {
   return <>{result.answers.map((a, index) => <View key={`${index}-${a.component}`} style={styles.card}><TrackText>{a.component}</TrackText><TrackText>{a.question}</TrackText><TrackText>{a.answer}</TrackText></View>)}</>;
@@ -24,7 +25,36 @@ function Content({ owner, type, id }: { owner: string; type: Assessments; id: st
     const sub = BackHandler.addEventListener('hardwareBackPress', () => { back(); return true; });
     let active = true;
     setLoading(true); setFailedAttempt(null); setResult(null);
-    void ResultStorage.get(owner, type, id).then(value => { if (active) { setResult(value); setLoading(false); } }).catch(() => { if (active) { setFailedAttempt(retry); setLoading(false); } });
+    void (async () => {
+      try {
+        const local = await ResultStorage.get(owner, type, id);
+        if (local) {
+          if (active) {
+            setResult(local);
+            setLoading(false);
+          }
+          return;
+        }
+        if (!id) {
+          if (active) setLoading(false);
+          return;
+        }
+        const token = await getValidAccessToken();
+        if (!token) {
+          throw new Error('Sign in to load assessment results.');
+        }
+        const remote = await ResultStorage.getRemote(token, id);
+        if (active) {
+          setResult(remote.type === type ? remote : null);
+          setLoading(false);
+        }
+      } catch {
+        if (active) {
+          setFailedAttempt(retry);
+          setLoading(false);
+        }
+      }
+    })();
     return () => { active = false; sub.remove(); };
   }, [owner, type, id, retry, back]));
   return <><Stack.Screen options={{ gestureEnabled: false }} /><TrackPage>
